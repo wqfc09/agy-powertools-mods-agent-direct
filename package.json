@@ -1,0 +1,13 @@
+{
+  "name": "agy-powertools-mods-agent-direct",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wqfc09/agy-powertools-mods-agent-direct.git"
+  },
+  "scripts": {
+    "test": "node --test test/adapter.test.mjs"
+  }
+}

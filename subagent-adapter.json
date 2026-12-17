@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "agent-direct",
+  "displayName": "Agent Direct (Codex + Pi)",
+  "runtime": "node",
+  "entry": "adapter.mjs",
+  "defaultModel": "codex/default",
+  "description": {
+    "zh-CN": "直连各家引擎原生服务协议的子智能体伴生插件：将本机 Codex App Server 与可选原版 Pi CLI（--mode rpc）聚合到单一插件，内建热加载 config.json，支持实时引导、孙代理可视化、AGY-Powertools 独立分区归类、关记忆隔离与可配置清理。",
+    "en": "Direct native-protocol subagent companion adapter combining local Codex App Server and optional upstream Pi CLI (--mode rpc), with hot-reloadable config.json, live steering, nested subagent telemetry, AGY-Powertools section grouping, memory isolation, and configurable cleanup."
+  },
+  "capabilities": {
+    "streaming": true,
+    "resume": true,
+    "images": false,
+    "steering": true,
+    "cleanup": true,
+    "nestedAgents": true,
+    "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    "permissions": ["read-only", "workspace-write", "workspace-exec", "full-access"]
+  }
+}
