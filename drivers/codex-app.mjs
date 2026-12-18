@@ -427,6 +427,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     : '';
   const sandbox = mapPermissionToSandbox(req.permission || 'read-only');
   const ephemeral = req.ephemeral === true;
+  const nestedAgentsEnabled = req.nestedAgents === true;
   const autoArchive = !ephemeral && cfg.autoArchiveOnComplete === true;
   const targetSectionName = ephemeral ? '' : (typeof cfg.sectionName === 'string' ? cfg.sectionName.trim() : '');
 
@@ -438,6 +439,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   let activeTurnId = '';
   let contextWindow = 0;
   let usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 };
+  let lastUsage = null;
   let baselineUsage = null;
   let fullText = '';
   let reasoningBuf = '';
@@ -539,7 +541,8 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       ...(!ephemeral && rootThreadId ? { sessionId: formatSid(rootThreadId), resumeCommand: resumeCmd } : {}),
       model: formatModel(activeModel),
       ...(contextWindow > 0 ? { contextWindow } : {}),
-      usage
+      usage,
+      ...(lastUsage ? { lastUsage } : {})
     });
     try { stdinRl?.close(); } catch {}
     try { child.stdin?.end(); } catch {}
@@ -833,8 +836,9 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     const evtThreadId = String(p.threadId || p.thread?.id || '').trim();
     const isChildThread = Boolean(rootThreadId && evtThreadId && evtThreadId !== rootThreadId && SESSION_ID_RE.test(evtThreadId));
 
-    // Nested child thread routing (PR 4 protocol)
+    // Nested child thread routing (only when host explicitly negotiates nestedAgents: true)
     if (isChildThread) {
+      if (!nestedAgentsEnabled) return;
       const cid = evtThreadId;
       if (method === 'thread/started') {
         const tObj = p.thread || {};
@@ -950,10 +954,12 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
           baselineUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 };
         }
       }
+      if (rawLast) lastUsage = rawLast;
       usage = isResuming ? subtractUsage(rawTotal, baselineUsage) : rawTotal;
       emit({
         type: 'usage',
         ...usage,
+        ...(lastUsage ? { lastUsage } : {}),
         ...(contextWindow > 0 ? { contextWindow } : {}),
         model: formatModel(activeModel)
       });
@@ -984,6 +990,17 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       }
       if (itemType === 'collabAgentToolCall') {
         flushReasoning();
+        if (!nestedAgentsEnabled) {
+          const toolName = sanitizeText(item.tool || 'subagent', 64) || 'subagent';
+          if (!completed) {
+            seenToolIds.add(itemId);
+            emit({ type: 'tool_start', id: itemId, name: toolName });
+          } else {
+            const ok = item.status !== 'failed' && item.status !== 'error';
+            emit({ type: 'tool_end', id: itemId, name: toolName, ok });
+          }
+          return;
+        }
         const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [];
         const states = item.agentsStates && typeof item.agentsStates === 'object' ? item.agentsStates : {};
         const childIds = [...new Set([...receivers, ...Object.keys(states)])].filter(id => typeof id === 'string' && SESSION_ID_RE.test(id));
@@ -1004,6 +1021,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       }
       if (itemType === 'subAgentActivity') {
         flushReasoning();
+        if (!nestedAgentsEnabled) return;
         const cid = typeof item.agentThreadId === 'string' ? item.agentThreadId.trim() : '';
         if (cid && SESSION_ID_RE.test(cid)) {
           const pathLeaf = typeof item.agentPath === 'string' ? item.agentPath.trim().split('/').filter(Boolean).pop() : '';

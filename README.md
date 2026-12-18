@@ -7,6 +7,16 @@ Direct native-protocol, zero-dependency Agy Powertools companion subagent adapte
 
 > Supersedes and replaces the retired `agy-powertools-mods-pi` adapter by connecting directly to Codex App Server and Pi CLI RPC under one configurable plugin with built-in hot-reloadable `config.json`.
 
+## Host Compatibility Matrix (Automatic Capability Negotiation)
+
+This adapter negotiates optional protocol extensions from the host `run` handshake so it runs cleanly on stock upstream Agy Powertools as well as extended hosts:
+
+| Host Version | Works Out of the Box | Auto-Negotiated Behavior |
+| :--- | :--- | :--- |
+| **Upstream Agy Powertools (Adapter v1.0)** | Dynamic Codex & Pi model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation, single-step `lastUsage` context reporting | `steering` defaults off (server input prompts decline cleanly without hanging); child thread events are suppressed and `collabAgentToolCall` degrades into a normal parent tool step so grandchild output never pollutes the parent reply. |
+| **Upstream Agy Powertools + Adapter v1.1** | Everything above + live mid-run steering (`steering: true`), mid-run questioning (`question`/`question_reply`), and Clear/Delete cleanup (`delete` action) | Unlocked automatically when the host sends `steering: true` and invokes `delete`. |
+| **Extended / Fork Hosts (`nestedAgents: true`)** | Everything above + full nested grandchild telemetry (`child_agent` and `childId`-scoped events) | Unlocked automatically when the host sends `nestedAgents: true` in the `run` handshake. |
+
 ---
 
 ## Agent Interactive Installation Guide (Read First)

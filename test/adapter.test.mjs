@@ -68,6 +68,12 @@ rl.on('line', line => {
     send({ method: 'thread/tokenUsage/updated', params: { threadId: 'thr_child_9', tokenUsage: { total: { inputTokens: 800, outputTokens: 50, cachedInputTokens: 200, totalTokens: 850 }, modelContextWindow: 380000 } } });
     send({ method: 'item/agentMessage/delta', params: { threadId: 'thr_child_9', delta: 'Child done' } });
     send({ method: 'turn/completed', params: { threadId: 'thr_child_9', turn: { id: 'cturn_1', status: 'completed' } } });
+    send({ method: 'item/completed', params: { threadId: rootTid, item: { type: 'collabAgentToolCall', id: 'col_1', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['thr_child_9'], agentsStates: { thr_child_9: { status: 'completed' } } } } });
+    send({ method: 'thread/tokenUsage/updated', params: { threadId: rootTid, tokenUsage: { total: { inputTokens: 2400, outputTokens: 120, cachedInputTokens: 1000, totalTokens: 2520 }, last: { inputTokens: 1200, outputTokens: 60, cachedInputTokens: 600, totalTokens: 1260 }, modelContextWindow: 380000 } } });
+    if (process.env.MOCK_CODEX_AUTO_FINISH === '1') {
+      send({ method: 'item/agentMessage/delta', params: { threadId: rootTid, delta: 'root-only-reply' } });
+      send({ method: 'turn/completed', params: { threadId: rootTid, turn: { id: turnId, status: 'completed' } } });
+    }
     return;
   }
   if (msg.method === 'turn/steer') {
@@ -199,7 +205,8 @@ test('codex/* driver disables memories/history/notify, groups into AGY-Powertool
         cwd: dir,
         permission: 'read-only',
         model: 'codex/gpt-6-luna',
-        steering: true
+        steering: true,
+        nestedAgents: true
       }) + '\n');
     });
 
@@ -211,11 +218,14 @@ test('codex/* driver disables memories/history/notify, groups into AGY-Powertool
     assert.equal(childThink?.text, 'child reason');
     const childUsage = events.find(e => e.type === 'usage' && e.childId === 'thr_child_9');
     assert.equal(childUsage?.totalTokens, 850);
+    const rootUsage = events.find(e => e.type === 'usage' && !e.childId);
+    assert.equal(rootUsage?.lastUsage?.inputTokens, 1200);
     const done = events.find(e => e.type === 'done');
     assert.equal(done?.sessionId, 'codex:thr_root_1');
     assert.equal(done?.model, 'codex/gpt-6-luna');
     assert.equal(done?.resumeCommand, 'codex resume thr_root_1');
     assert.equal(done?.text, 'root:[Parent Guidance] wrap up');
+    assert.equal(done?.lastUsage?.inputTokens, 1200);
 
     const traces = readFileSync(traceFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
     const spawnTrace = traces.find(t => t.event === 'spawn');
@@ -227,6 +237,37 @@ test('codex/* driver disables memories/history/notify, groups into AGY-Powertool
     assert.ok(traces.some(t => t.event === 'section_create' && t.name === 'AGY-Powertools'));
     assert.ok(traces.some(t => t.event === 'section_move' && t.threadId === 'thr_root_1' && t.sectionId === 'sec_agy_1'));
     assert.equal(traces.some(t => t.event === 'thread/archive'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex/* driver suppresses childId events and degrades collabAgentToolCall cleanly on stock hosts without nestedAgents', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-direct-stock-host-'));
+  try {
+    const codexBin = makeMockCodex(dir);
+    const run = await runOnce('run', {
+      protocolVersion: 1,
+      action: 'run',
+      prompt: 'Stock upstream host run',
+      cwd: dir,
+      permission: 'read-only',
+      model: 'codex/gpt-6-luna'
+    }, { CODEX_BIN: codexBin, MOCK_CODEX_AUTO_FINISH: '1' });
+
+    assert.equal(run.code, 0, run.err);
+    const events = run.out.trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(events.some(e => e.type === 'child_agent'), false, 'must not emit child_agent without host negotiation');
+    assert.equal(events.some(e => Boolean(e.childId)), false, 'must not leak childId-scoped events into stock hosts');
+    const toolStart = events.find(e => e.type === 'tool_start' && e.name === 'spawnAgent');
+    const toolEnd = events.find(e => e.type === 'tool_end' && e.name === 'spawnAgent');
+    assert.ok(toolStart, 'collabAgentToolCall should degrade into a parent tool_start step');
+    assert.equal(toolEnd?.ok, true, 'collabAgentToolCall should degrade into a parent tool_end step');
+    const allDeltaText = events.filter(e => e.type === 'delta').map(e => e.text).join('');
+    assert.equal(allDeltaText, 'root-only-reply');
+    const done = events.find(e => e.type === 'done');
+    assert.equal(done?.text, 'root-only-reply');
+    assert.equal(done?.lastUsage?.inputTokens, 1200);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
