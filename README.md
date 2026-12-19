@@ -13,8 +13,8 @@ This adapter negotiates optional protocol extensions from the host `run` handsha
 
 | Host Version | Works Out of the Box | Auto-Negotiated Behavior |
 | :--- | :--- | :--- |
-| **Upstream Agy Powertools (Adapter v1.0)** | Dynamic Codex & Pi model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation, single-step `lastUsage` context reporting | `steering` defaults off (server input prompts decline cleanly without hanging); child thread events are suppressed and `collabAgentToolCall` degrades into a normal parent tool step so grandchild output never pollutes the parent reply. |
-| **Upstream Agy Powertools + Adapter v1.1** | Everything above + live mid-run steering (`steering: true`), mid-run questioning (`question`/`question_reply`), and Clear/Delete cleanup (`delete` action) | Unlocked automatically when the host sends `steering: true` and invokes `delete`. |
+| **Upstream Agy Powertools `v2.21.0-beta.14+` (Adapter v1.1 + Workgroup UI)** | Dynamic Codex & Pi model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation, single-step `lastUsage` context reporting, **live mid-run steering (`steering: true`)**, **mid-run questioning (`question`/`question_reply`)**, **Clear/Delete cleanup (`delete`)**, and native workgroup tool/thinking summaries (`edit_file` / `shell`) | Full Adapter v1.1 enabled automatically; child thread events are suppressed and `collabAgentToolCall` degrades cleanly into a normal parent tool step so grandchild output never pollutes the parent reply. |
+| **Older Upstream Agy Powertools (Adapter v1.0)** | Dynamic model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation | `steering` defaults off (server input prompts decline cleanly without hanging) and child events stay suppressed. |
 | **Extended / Fork Hosts (`nestedAgents: true`)** | Everything above + full nested grandchild telemetry (`child_agent` and `childId`-scoped events) | Unlocked automatically when the host sends `nestedAgents: true` in the `run` handshake. |
 
 ---

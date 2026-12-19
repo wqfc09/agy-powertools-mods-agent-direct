@@ -657,7 +657,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       const firstPath = normalizeRelPath(cwd, changes[0]?.path || item.path || '');
       if (!completed) {
         if (!childId) seenToolIds.add(itemId);
-        emit({ type: 'tool_start', ...scope, id: itemId, name: 'file_change', ...(firstPath ? { path: firstPath } : {}) });
+        emit({ type: 'tool_start', ...scope, id: itemId, name: 'edit_file', ...(firstPath ? { path: firstPath } : {}) });
       } else {
         const ok = item.status !== 'failed' && item.status !== 'declined';
         if (changes.length > 0) {
@@ -669,7 +669,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
               type: 'tool_end',
               ...scope,
               id: i === 0 ? itemId : `${itemId}_${i}`,
-              name: 'file_change',
+              name: 'edit_file',
               ok,
               ...(rel ? { path: rel } : {}),
               added,
@@ -677,7 +677,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
             });
           }
         } else {
-          emit({ type: 'tool_end', ...scope, id: itemId, name: 'file_change', ok, ...(firstPath ? { path: firstPath } : {}) });
+          emit({ type: 'tool_end', ...scope, id: itemId, name: 'edit_file', ok, ...(firstPath ? { path: firstPath } : {}) });
         }
       }
       return true;

@@ -69,6 +69,8 @@ rl.on('line', line => {
     send({ method: 'item/agentMessage/delta', params: { threadId: 'thr_child_9', delta: 'Child done' } });
     send({ method: 'turn/completed', params: { threadId: 'thr_child_9', turn: { id: 'cturn_1', status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: rootTid, item: { type: 'collabAgentToolCall', id: 'col_1', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['thr_child_9'], agentsStates: { thr_child_9: { status: 'completed' } } } } });
+    send({ method: 'item/started', params: { threadId: rootTid, item: { type: 'fileChange', id: 'fc_1', changes: [{ path: 'src/demo.js' }] } } });
+    send({ method: 'item/completed', params: { threadId: rootTid, item: { type: 'fileChange', id: 'fc_1', status: 'completed', changes: [{ path: 'src/demo.js', diff: '+const a = 1;\\n' }] } } });
     send({ method: 'thread/tokenUsage/updated', params: { threadId: rootTid, tokenUsage: { total: { inputTokens: 2400, outputTokens: 120, cachedInputTokens: 1000, totalTokens: 2520 }, last: { inputTokens: 1200, outputTokens: 60, cachedInputTokens: 600, totalTokens: 1260 }, modelContextWindow: 380000 } } });
     if (process.env.MOCK_CODEX_AUTO_FINISH === '1') {
       send({ method: 'item/agentMessage/delta', params: { threadId: rootTid, delta: 'root-only-reply' } });
@@ -123,7 +125,9 @@ rl.on('line', line => {
     send({ id: msg.id, type: 'response', command: 'prompt', success: true });
     send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'alpha ' } });
     send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'beta' } });
+    send({ type: 'message_end', message: { usage: { input: 200, cacheRead: 800, output: 50 } } });
     send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'pi-ok' } });
+    send({ type: 'message_end', message: { text: 'pi-ok', usage: { input: 100, cacheRead: 1100, output: 40 } } });
     send({ type: 'agent_settled' });
   }
 });
@@ -263,6 +267,9 @@ test('codex/* driver suppresses childId events and degrades collabAgentToolCall 
     const toolEnd = events.find(e => e.type === 'tool_end' && e.name === 'spawnAgent');
     assert.ok(toolStart, 'collabAgentToolCall should degrade into a parent tool_start step');
     assert.equal(toolEnd?.ok, true, 'collabAgentToolCall should degrade into a parent tool_end step');
+    const editToolEnd = events.find(e => e.type === 'tool_end' && e.name === 'edit_file');
+    assert.equal(editToolEnd?.ok, true, 'fileChange should map to edit_file for native workgroup summaries');
+    assert.equal(editToolEnd?.added, 1);
     const allDeltaText = events.filter(e => e.type === 'delta').map(e => e.text).join('');
     assert.equal(allDeltaText, 'root-only-reply');
     const done = events.find(e => e.type === 'done');
@@ -297,6 +304,12 @@ test('pi/* driver routes session prefix and unified delete cleans both codex:* a
     assert.ok(done?.sessionId?.startsWith('pi:'));
     assert.equal(done.model, 'pi/glm-5.3-flash');
     assert.equal(done.text, 'pi-ok');
+    assert.equal(done.usage?.inputTokens, 2200);
+    assert.equal(done.usage?.cachedInputTokens, 1900);
+    assert.equal(done.usage?.outputTokens, 90);
+    assert.equal(done.lastUsage?.inputTokens, 1200);
+    assert.equal(done.lastUsage?.cachedInputTokens, 1100);
+    assert.equal(done.lastUsage?.outputTokens, 40);
 
     const delTraceFile = join(dir, 'del-trace.jsonl');
     const del = await runOnce('delete', {

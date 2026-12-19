@@ -389,6 +389,24 @@ export async function runPiDriver(req, stdinRl, emit) {
   let steerSeq = 0;
   const pendingUiRequests = new Map();
   let usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0 };
+  let lastUsage = null;
+  let sawMessageUsage = false;
+
+  const normalizePiUsage = raw => {
+    if (!raw || typeof raw !== 'object') return null;
+    const rawInput = Math.max(0, Number(raw.input ?? raw.inputTokens ?? 0) || 0);
+    const outputTokens = Math.max(0, Number(raw.output ?? raw.outputTokens ?? 0) || 0);
+    const cachedInputTokens = Math.max(0, Number(raw.cacheRead ?? raw.cachedInputTokens ?? 0) || 0);
+    const cacheWrite = Math.max(0, Number(raw.cacheWrite ?? 0) || 0);
+    const reportedTotal = Math.max(0, Number(raw.totalTokens ?? 0) || 0);
+    const isSplitInput = raw.input !== undefined && raw.inputTokens === undefined;
+    const inputTokens = isSplitInput
+      ? (rawInput + cachedInputTokens + cacheWrite)
+      : Math.max(rawInput, cachedInputTokens);
+    const totalTokens = reportedTotal > 0 ? Math.max(reportedTotal, inputTokens + outputTokens) : (inputTokens + outputTokens);
+    if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) return null;
+    return { inputTokens, outputTokens, cachedInputTokens, totalTokens };
+  };
 
   const flushReasoning = () => {
     const clean = reasoningBuf.trim();
@@ -572,16 +590,23 @@ export async function runPiDriver(req, stdinRl, emit) {
 
       if (evType === 'message_end' || evType === 'agent_end' || evType === 'agent_settled') {
         flushReasoning();
-        const msgUsage = ev.message?.usage || ev.usage;
-        if (msgUsage && typeof msgUsage === 'object') {
-          usage = {
-            inputTokens: Math.max(0, Number(msgUsage.input ?? msgUsage.inputTokens ?? 0) || 0),
-            outputTokens: Math.max(0, Number(msgUsage.output ?? msgUsage.outputTokens ?? 0) || 0),
-            cachedInputTokens: Math.max(0, Number(msgUsage.cacheRead ?? msgUsage.cachedInputTokens ?? 0) || 0),
-            totalTokens: Math.max(0, Number(msgUsage.totalTokens ?? 0) || 0)
-          };
-          if (!usage.totalTokens) usage.totalTokens = usage.inputTokens + usage.outputTokens;
-          emit({ type: 'usage', ...usage });
+        const stepUsage = normalizePiUsage(ev.message?.usage || ev.usage);
+        if (stepUsage) {
+          if (evType === 'message_end') {
+            sawMessageUsage = true;
+            lastUsage = stepUsage;
+            usage = {
+              inputTokens: usage.inputTokens + stepUsage.inputTokens,
+              outputTokens: usage.outputTokens + stepUsage.outputTokens,
+              cachedInputTokens: usage.cachedInputTokens + stepUsage.cachedInputTokens,
+              totalTokens: usage.totalTokens + stepUsage.totalTokens
+            };
+            emit({ type: 'usage', ...usage, lastUsage });
+          } else if (!sawMessageUsage) {
+            lastUsage = stepUsage;
+            usage = stepUsage;
+            emit({ type: 'usage', ...usage, lastUsage });
+          }
         }
         if (evType === 'message_end' && typeof ev.message?.text === 'string' && ev.message.text) finalText = ev.message.text;
         if (evType === 'agent_settled') {
@@ -646,7 +671,9 @@ export async function runPiDriver(req, stdinRl, emit) {
         text: finalText.trim(),
         ...(activeSid ? { sessionId: formatSid(activeSid) } : {}),
         model: formatModel(activeModel),
-        ...(resumeCmd ? { resumeCommand: resumeCmd } : {})
+        ...(resumeCmd ? { resumeCommand: resumeCmd } : {}),
+        ...(usage.totalTokens > 0 ? { usage } : {}),
+        ...(lastUsage ? { lastUsage } : {})
       });
       resolveRun();
     });
