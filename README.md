@@ -2,8 +2,8 @@
 
 Direct native-protocol, zero-dependency Agy Powertools companion subagent adapter (`Subagent Adapter v1.1 + nestedAgents`) that talks directly to each coding engine's official interactive server protocol:
 
-- **Codex App Server (`codex/<model>`)**: dynamic model discovery (`model/list`), live mid-run steering (`turn/steer`), mid-run questioning (`item/tool/requestUserInput`), nested grandchild agent telemetry (`collabAgentToolCall`, `subAgentActivity`, child thread events), dedicated `AGY-Powertools` section grouping with memory/history/notify isolation (`features.memories=false`, `history.persistence="none"`, `notify=[]`), and configurable cleanup (`archive-and-delete` / `archive-only` / `keep`) while preserving the `AGY-Powertools` section.
-- **Pi CLI (`pi/<model>`)**: optional upstream `pi --mode rpc` model discovery (`get_available_models`), buffered reasoning steps, persistent `.jsonl` sessions in private `plugin_data`, live mid-run steering (`type: "steer"`), extension UI questioning (`extension_ui_request`), and contained session file deletion.
+- **Codex App Server (`codex/<model>`)**: dynamic model discovery (`model/list` with `inputModalities`), multimodal image attachments (`localImage` input items), live mid-run steering (`turn/steer`), mid-run questioning (`item/tool/requestUserInput`), nested grandchild agent telemetry (`collabAgentToolCall`, `subAgentActivity`, child thread events), dedicated `AGY-Powertools` section grouping with memory/history/notify isolation (`features.memories=false`, `history.persistence="none"`, `notify=[]`), and configurable cleanup (`archive-and-delete` / `archive-only` / `keep`) while preserving the `AGY-Powertools` section.
+- **Pi CLI (`pi/<model>`)**: optional upstream `pi --mode rpc` model discovery (`get_available_models` with `input` modalities), multimodal image attachments (magic-byte MIME detection + base64 `ImageContent`), buffered reasoning steps, persistent `.jsonl` sessions in private `plugin_data`, live mid-run steering (`type: "steer"`), extension UI questioning (`extension_ui_request`), and contained session file deletion.
 
 > Supersedes and replaces the retired `agy-powertools-mods-pi` adapter by connecting directly to Codex App Server and Pi CLI RPC under one configurable plugin with built-in hot-reloadable `config.json`.
 
@@ -13,6 +13,7 @@ This adapter negotiates optional protocol extensions from the host `run` handsha
 
 | Host Version | Works Out of the Box | Auto-Negotiated Behavior |
 | :--- | :--- | :--- |
+| **Upstream Agy Powertools `v2.21.0-beta.22+` (Adapter v1.1 + Images + Workgroup UI)** | Everything below + **multimodal image attachments (`capabilities.images: true`)**: Codex `localImage` and Pi base64 `ImageContent` with magic-byte MIME detection | Image paths passed by the host in `run` (`images: string[]`) are validated up front and forwarded natively to `turn/start` (`localImage`) or Pi `prompt` (`ImageContent`). |
 | **Upstream Agy Powertools `v2.21.0-beta.14+` (Adapter v1.1 + Workgroup UI)** | Dynamic Codex & Pi model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation, single-step `lastUsage` context reporting, **live mid-run steering (`steering: true`)**, **mid-run questioning (`question`/`question_reply`)**, **Clear/Delete cleanup (`delete`)**, and native workgroup tool/thinking summaries (`edit_file` / `shell`) | Full Adapter v1.1 enabled automatically; child thread events are suppressed and `collabAgentToolCall` degrades cleanly into a normal parent tool step so grandchild output never pollutes the parent reply. |
 | **Older Upstream Agy Powertools (Adapter v1.0)** | Dynamic model discovery, persistent thread resume, `AGY-Powertools` section grouping, memory/history/notify isolation | `steering` defaults off (server input prompts decline cleanly without hanging) and child events stay suppressed. |
 | **Extended / Fork Hosts (`nestedAgents: true`)** | Everything above + full nested grandchild telemetry (`child_agent` and `childId`-scoped events) | Unlocked automatically when the host sends `nestedAgents: true` in the `run` handshake. |
@@ -108,6 +109,7 @@ Agy Powertools' built-in Codex backend runs one-shot non-interactive `codex exec
 | Capability | Built-in `codex exec` | `codex/*` via `agent-direct` (`codex app-server`) |
 |---|---|---|
 | Dynamic model & effort discovery | Static / CLI config | Live `model/list` + `config/read` |
+| Multimodal image attachments | Supported (`v2.21.0-beta.22+`) | Native `localImage` in `turn/start` & `turn/steer` |
 | Mid-run live steering (`external_steer_worker`) | Not supported | Native `turn/steer` |
 | Mid-run clarifying questions | Not supported | Native `item/tool/requestUserInput` |
 | Nested grandchild subagent telemetry | Not exposed | Native `collabAgentToolCall`, `subAgentActivity`, and child thread event routing |

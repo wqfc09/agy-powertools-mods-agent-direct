@@ -33,7 +33,7 @@ rl.on('line', line => {
   if (msg.method === 'initialize') { send({ id: msg.id, result: { serverInfo: { name: 'mock' } } }); return; }
   if (msg.method === 'initialized') return;
   if (msg.method === 'model/list') {
-    send({ id: msg.id, result: { data: [{ model: 'gpt-6-luna', displayName: 'GPT-6 Luna', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }] } });
+    send({ id: msg.id, result: { data: [{ model: 'gpt-6-luna', displayName: 'GPT-6 Luna', isDefault: true, inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }] } });
     return;
   }
   if (msg.method === 'config/read') { send({ id: msg.id, result: { config: { model: 'gpt-6-luna', model_reasoning_effort: 'low' } } }); return; }
@@ -58,6 +58,7 @@ rl.on('line', line => {
     return;
   }
   if (msg.method === 'turn/start') {
+    record({ event: 'turn_start', input: msg.params?.input || [] });
     send({ id: msg.id, result: { turn: { id: turnId } } });
     send({ method: 'turn/started', params: { threadId: rootTid, turn: { id: turnId } } });
     // Emit nested grandchild agent activity + child thread events!
@@ -108,13 +109,18 @@ const sDir = sDirIdx >= 0 ? args[sDirIdx + 1] : '';
 const sessionFile = sDir ? join(sDir, '2026-12-17_rpc.jsonl') : '';
 if (sDir && !existsSync(sDir)) mkdirSync(sDir, { recursive: true });
 if (sessionFile) writeFileSync(sessionFile, '{"turn":1}\\n', 'utf8');
+const traceFile = process.env.MOCK_PI_TRACE || '';
+const record = obj => {
+  if (!traceFile) return;
+  writeFileSync(traceFile, JSON.stringify(obj) + '\\n', { encoding: 'utf8', flag: 'a' });
+};
 const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.type === 'get_available_models') {
-    send({ id: msg.id, type: 'response', command: 'get_available_models', success: true, data: { models: [{ id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', contextWindow: 1048576 }] } });
+    send({ id: msg.id, type: 'response', command: 'get_available_models', success: true, data: { models: [{ id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', contextWindow: 1048576, input: ['text', 'image'] }] } });
     return;
   }
   if (msg.type === 'get_state') {
@@ -122,6 +128,7 @@ rl.on('line', line => {
     return;
   }
   if (msg.type === 'prompt') {
+    record({ event: 'prompt', message: msg.message, images: msg.images || [] });
     send({ id: msg.id, type: 'response', command: 'prompt', success: true });
     send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'alpha ' } });
     send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'beta' } });
@@ -421,9 +428,104 @@ test('config.json hot-reloads pi.enabled, custom sectionName, and all three clea
   }
 });
 
+test('codex/* sends localImage items in turn/start, pi/* sends base64 ImageContent with magic-byte MIME, and invalid images fail fast before spawning', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-direct-images-'));
+  const codexTrace = join(dir, 'codex-trace.jsonl');
+  const piTrace = join(dir, 'pi-trace.jsonl');
+  const sDir = join(dir, 'pi-sessions');
+  // Valid 1x1 PNG bytes saved with .jpg extension to verify magic-byte MIME detection beats extension
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8bQAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const imgFile = join(dir, 'misnamed-png.jpg');
+  const badTextFile = join(dir, 'not-an-image.txt');
+  writeFileSync(imgFile, pngBytes);
+  writeFileSync(badTextFile, 'plain text');
+
+  try {
+    const codexBin = makeMockCodex(dir);
+    const piBin = makeMockPi(dir);
+
+    // 1. Probe exposes inputModalities / supportsImages for both drivers
+    const probeRes = await runOnce('probe', { protocolVersion: 1, action: 'probe' }, { CODEX_BIN: codexBin, PI_CLI_BIN: piBin });
+    assert.equal(probeRes.code, 0, probeRes.err);
+    const probeData = JSON.parse(probeRes.out.trim());
+    const codexModel = probeData.models.find(m => m.model === 'codex/gpt-6-luna');
+    const piModel = probeData.models.find(m => m.model === 'pi/glm-5.3-flash');
+    assert.equal(codexModel?.supportsImages, true);
+    assert.deepEqual(codexModel?.inputModalities, ['text', 'image']);
+    assert.equal(piModel?.supportsImages, true);
+    assert.deepEqual(piModel?.inputModalities, ['text', 'image']);
+
+    // 2. Codex image-only turn (empty prompt + relative image path)
+    const codexRes = await runOnce('run', {
+      protocolVersion: 1,
+      action: 'run',
+      prompt: '',
+      images: ['misnamed-png.jpg'],
+      cwd: dir,
+      permission: 'read-only',
+      model: 'codex/gpt-6-luna',
+      ephemeral: true
+    }, { CODEX_BIN: codexBin, MOCK_CODEX_TRACE: codexTrace, MOCK_CODEX_AUTO_FINISH: '1' });
+    assert.equal(codexRes.code, 0, codexRes.err);
+    const codexTraces = readFileSync(codexTrace, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const turnStart = codexTraces.find(t => t.event === 'turn_start');
+    assert.deepEqual(turnStart?.input, [{ type: 'localImage', path: imgFile }]);
+
+    // 3. Pi prompt carries base64 ImageContent with magic-detected image/png MIME type
+    const piRes = await runOnce('run', {
+      protocolVersion: 1,
+      action: 'run',
+      prompt: 'Describe this screenshot',
+      images: [imgFile],
+      cwd: dir,
+      permission: 'read-only',
+      model: 'pi/glm-5.3-flash'
+    }, { PI_CLI_BIN: piBin, AGY_AGENT_DIRECT_PI_SESSIONS_DIR: sDir, MOCK_PI_TRACE: piTrace });
+    assert.equal(piRes.code, 0, piRes.err);
+    const piTraces = readFileSync(piTrace, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const piPrompt = piTraces.find(t => t.event === 'prompt');
+    assert.equal(piPrompt?.message, 'Describe this screenshot');
+    assert.deepEqual(piPrompt?.images, [{ type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' }]);
+
+    // 4. Missing or unsupported image fails fast with structured error
+    const missingRes = await runOnce('run', {
+      protocolVersion: 1,
+      action: 'run',
+      prompt: 'Check missing',
+      images: [join(dir, 'does-not-exist.png')],
+      cwd: dir,
+      permission: 'read-only',
+      model: 'codex/gpt-6-luna'
+    }, { CODEX_BIN: codexBin });
+    assert.notEqual(missingRes.code, 0);
+    const missingEvt = JSON.parse(missingRes.out.trim().split('\n')[0]);
+    assert.equal(missingEvt.type, 'error');
+    assert.equal(missingEvt.code, 'invalid-image');
+
+    const badFmtRes = await runOnce('run', {
+      protocolVersion: 1,
+      action: 'run',
+      prompt: 'Check bad format',
+      images: [badTextFile],
+      cwd: dir,
+      permission: 'read-only',
+      model: 'pi/glm-5.3-flash'
+    }, { PI_CLI_BIN: piBin, AGY_AGENT_DIRECT_PI_SESSIONS_DIR: sDir });
+    assert.notEqual(badFmtRes.code, 0);
+    const badFmtEvt = JSON.parse(badFmtRes.out.trim().split('\n')[0]);
+    assert.equal(badFmtEvt.type, 'error');
+    assert.equal(badFmtEvt.code, 'unsupported-image-format');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('manifests and source files are valid and contain zero forbidden middle dots', () => {
   const dotRe = /[\u00b7\u2022\u2027\u30fb]/u;
-  for (const rel of ['plugin.json', 'subagent-adapter.json', 'package.json', 'config.json', 'README.md', 'MAINTENANCE.md', 'adapter.mjs', 'lib/config.mjs', 'drivers/codex-app.mjs', 'drivers/pi-rpc.mjs']) {
+  for (const rel of ['plugin.json', 'subagent-adapter.json', 'package.json', 'config.json', 'README.md', 'MAINTENANCE.md', 'adapter.mjs', 'lib/config.mjs', 'lib/images.mjs', 'drivers/codex-app.mjs', 'drivers/pi-rpc.mjs']) {
     const txt = readFileSync(join(MOD_ROOT, rel), 'utf8');
     assert.equal(dotRe.test(txt), false, `Forbidden middle dot in ${rel}`);
     if (rel.endsWith('.json')) JSON.parse(txt);

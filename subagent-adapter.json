@@ -12,7 +12,7 @@
   "capabilities": {
     "streaming": true,
     "resume": true,
-    "images": false,
+    "images": true,
     "steering": true,
     "cleanup": true,
     "nestedAgents": true,

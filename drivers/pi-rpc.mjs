@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { loadPiImageContents } from '../lib/images.mjs';
 
 const PERMISSION_PROFILES = Object.freeze({
   'read-only': Object.freeze({ tools: 'read,grep,find,ls', disableExtensions: true }),
@@ -213,10 +214,14 @@ function probeModelsViaRpc(timeoutMs = 2000) {
             .map(m => {
               const id = typeof m === 'string' ? m : (m?.id || m?.model || '');
               if (!id) return null;
+              const modalities = Array.isArray(m?.input)
+                ? m.input.map(v => String(v || '').trim().toLowerCase()).filter(Boolean)
+                : [];
               return {
                 model: String(id),
                 ...(m?.name ? { displayName: String(m.name) } : {}),
-                ...(Number.isFinite(Number(m?.contextWindow)) ? { contextWindow: Math.floor(Number(m.contextWindow)) } : {})
+                ...(Number.isFinite(Number(m?.contextWindow)) ? { contextWindow: Math.floor(Number(m.contextWindow)) } : {}),
+                ...(modalities.length > 0 ? { inputModalities: modalities, supportsImages: modalities.includes('image') } : {})
               };
             })
             .filter(Boolean)
@@ -296,6 +301,16 @@ export async function runPiDriver(req, stdinRl, emit) {
   const permissionKey = Object.hasOwn(PERMISSION_PROFILES, req.permission) ? req.permission : 'read-only';
   const profile = PERMISSION_PROFILES[permissionKey];
   const ephemeral = Boolean(req.ephemeral);
+  const cwd = typeof req.cwd === 'string' && req.cwd.trim() ? req.cwd.trim() : process.cwd();
+
+  let initialImages = [];
+  try {
+    initialImages = loadPiImageContents(req.images, cwd);
+  } catch (err) {
+    emit({ type: 'error', code: err?.code || 'invalid-image', message: String(err?.message || err) });
+    process.exitCode = 1;
+    return;
+  }
 
   const rawRequestedSid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
   if (!ephemeral && rawRequestedSid && !SESSION_ID_RE.test(rawRequestedSid)) {
@@ -341,7 +356,7 @@ export async function runPiDriver(req, stdinRl, emit) {
 
   const target = resolvePiSpawn(args);
   const child = spawn(target.cmd, target.args, {
-    cwd: req.cwd || process.cwd(),
+    cwd,
     shell: false,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe']
@@ -424,7 +439,18 @@ export async function runPiDriver(req, stdinRl, emit) {
       if (msg.type === 'steer' && typeof msg.message === 'string' && msg.message.trim()) {
         const label = msg.source === 'user' ? '[User Guidance]' : '[Parent Guidance]';
         clearLegacySettleTimer();
-        send({ id: `steer_${++steerSeq}`, type: 'steer', message: `${label} ${msg.message.trim()}` });
+        let steerImages = [];
+        if (Array.isArray(msg.images) && msg.images.length > 0) {
+          try {
+            steerImages = loadPiImageContents(msg.images, cwd);
+          } catch {}
+        }
+        send({
+          id: `steer_${++steerSeq}`,
+          type: 'steer',
+          message: `${label} ${msg.message.trim()}`,
+          ...(steerImages.length > 0 ? { images: steerImages } : {})
+        });
         return;
       }
       if (msg.type === 'question_reply') {
@@ -626,7 +652,12 @@ export async function runPiDriver(req, stdinRl, emit) {
 
   if (!ephemeral) send({ id: 'state_init', type: 'get_state' });
   const combinedPrompt = req.systemPrompt ? `${req.systemPrompt}\n\n${req.prompt}` : String(req.prompt || '');
-  send({ id: 'prompt_1', type: 'prompt', message: combinedPrompt });
+  send({
+    id: 'prompt_1',
+    type: 'prompt',
+    message: combinedPrompt,
+    ...(initialImages.length > 0 ? { images: initialImages } : {})
+  });
 
   await new Promise(resolveRun => {
     child.once('error', err => {

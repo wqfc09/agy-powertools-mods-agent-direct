@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import readline from 'node:readline';
 import { loadBridgeConfig } from '../lib/config.mjs';
+import { buildCodexUserInput } from '../lib/images.mjs';
 
 const CLIENT_INFO = Object.freeze({ name: 'agy-powertools-mods-agent-direct', version: '0.1.0' });
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
@@ -223,12 +224,16 @@ export async function probeCodexDriver(codexConfig) {
                 .map(e => (typeof e === 'string' ? e : e?.reasoningEffort))
                 .filter(e => typeof e === 'string' && VALID_EFFORTS.has(e))
               : [];
+            const modalities = Array.isArray(m.inputModalities)
+              ? m.inputModalities.map(v => String(v || '').trim().toLowerCase()).filter(Boolean)
+              : [];
             return {
               model: slug,
               ...(typeof m.displayName === 'string' && m.displayName.trim() ? { displayName: sanitizeText(m.displayName, 80) } : {}),
               ...(typeof m.description === 'string' && m.description.trim() ? { description: sanitizeText(m.description, 200) } : {}),
               ...(efforts.length > 0 ? { supportedEfforts: efforts } : {}),
-              ...(typeof m.defaultReasoningEffort === 'string' && VALID_EFFORTS.has(m.defaultReasoningEffort) ? { defaultEffort: m.defaultReasoningEffort } : {})
+              ...(typeof m.defaultReasoningEffort === 'string' && VALID_EFFORTS.has(m.defaultReasoningEffort) ? { defaultEffort: m.defaultReasoningEffort } : {}),
+              ...(modalities.length > 0 ? { inputModalities: modalities, supportsImages: modalities.includes('image') } : {})
             };
           });
         maybeDone();
@@ -419,6 +424,14 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
 
   const cwd = typeof req.cwd === 'string' && req.cwd.trim() ? req.cwd.trim() : process.cwd();
   const promptText = req.systemPrompt ? `${req.systemPrompt}\n\n${req.prompt}` : String(req.prompt || '');
+  let initialTurnInput;
+  try {
+    initialTurnInput = buildCodexUserInput(promptText, req.images, cwd);
+  } catch (err) {
+    emit({ type: 'error', code: err?.code || 'invalid-image', message: sanitizeText(err?.message || String(err), 1000) });
+    process.exitCode = 1;
+    return;
+  }
   const requestedModel = (typeof req.model === 'string' && req.model.trim() && req.model.trim() !== 'default')
     ? req.model.trim()
     : '';
@@ -511,13 +524,19 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       queuedSteers.push(steerMsg);
       return;
     }
+    let steerInput = [{ type: 'text', text: body }];
+    if (Array.isArray(steerMsg.images) && steerMsg.images.length > 0) {
+      try {
+        steerInput = buildCodexUserInput(body, steerMsg.images, cwd);
+      } catch {}
+    }
     writeRpc({
       id: ++rpcSeq,
       method: 'turn/steer',
       params: {
         threadId: rootThreadId,
         expectedTurnId: activeTurnId,
-        input: [{ type: 'text', text: body }]
+        input: steerInput
       }
     });
   };
@@ -793,7 +812,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
           method: 'turn/start',
           params: {
             threadId: rootThreadId,
-            input: [{ type: 'text', text: promptText }],
+            input: initialTurnInput,
             ...(effort ? { effort } : {})
           }
         });
