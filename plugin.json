@@ -1,5 +1,5 @@
 {
   "name": "agy-powertools-mods-agent-direct",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Direct native-protocol companion subagent adapter for Agy Powertools (Codex App Server + Pi CLI)."
 }

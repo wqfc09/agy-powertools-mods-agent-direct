@@ -1,4 +1,5 @@
 import { spawn, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -6,7 +7,7 @@ import readline from 'node:readline';
 import { loadBridgeConfig } from '../lib/config.mjs';
 import { buildCodexUserInput } from '../lib/images.mjs';
 
-const CLIENT_INFO = Object.freeze({ name: 'agy-powertools-mods-agent-direct', version: '0.1.0' });
+const CLIENT_INFO = Object.freeze({ name: 'agy-powertools-mods-agent-direct', version: '0.2.0' });
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 
@@ -267,7 +268,7 @@ export async function probeCodexDriver(codexConfig) {
 
 export async function deleteCodexSessions(rawIds, codexConfig) {
   const cfg = resolveEffectiveCodexConfig(codexConfig);
-  const policy = cfg.cleanupPolicy || 'archive-and-delete';
+  const policy = cfg.cleanupPolicy || 'delete';
   const ids = [...new Set(
     (Array.isArray(rawIds) ? rawIds : [])
       .map(id => (typeof id === 'string' ? id.trim() : ''))
@@ -282,6 +283,7 @@ export async function deleteCodexSessions(rawIds, codexConfig) {
   if (!binPath) return { ok: false, deleted: [], notFound: [], failed: ids };
 
   const archiveOnly = policy === 'archive-only';
+  const allowArchiveFallback = policy === 'archive-and-delete';
 
   return await new Promise(resolveDel => {
     const child = spawnCodexAppServer(binPath, cfg);
@@ -289,8 +291,7 @@ export async function deleteCodexSessions(rawIds, codexConfig) {
     let seq = 1;
     let idx = 0;
     let currentId = '';
-    let phase = 'archive';
-    let currentArchived = false;
+    let phase = archiveOnly ? 'archive' : 'delete';
     let deleteSupported = !archiveOnly;
     const deleted = [];
     const notFound = [];
@@ -329,10 +330,14 @@ export async function deleteCodexSessions(rawIds, codexConfig) {
         return;
       }
       currentId = ids[idx];
-      currentArchived = false;
-      phase = 'archive';
       seq += 1;
-      writeRpc({ id: seq, method: 'thread/archive', params: { threadId: currentId } });
+      if (archiveOnly || (!deleteSupported && allowArchiveFallback)) {
+        phase = 'archive';
+        writeRpc({ id: seq, method: 'thread/archive', params: { threadId: currentId } });
+      } else {
+        phase = 'delete';
+        writeRpc({ id: seq, method: 'thread/delete', params: { threadId: currentId } });
+      }
     };
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -352,42 +357,40 @@ export async function deleteCodexSessions(rawIds, codexConfig) {
         const isNotFound = errMsg.includes('not found') || errMsg.includes('does not exist') || errMsg.includes('no such');
         const isUnknownMethod = errCode === -32601 || errMsg.includes('method not found') || errMsg.includes('unknown method');
 
-        if (phase === 'archive') {
-          if (!msg.error || errMsg.includes('already archived')) {
-            currentArchived = true;
-          } else if (isNotFound) {
+        // Direct hard delete (never deletes the AGY-Powertools project or section itself)
+        if (phase === 'delete') {
+          if (!msg.error) {
+            deleted.push(currentId);
+            advance();
+            return;
+          }
+          if (isUnknownMethod) {
+            deleteSupported = false;
+            if (allowArchiveFallback) {
+              phase = 'archive';
+              seq += 1;
+              writeRpc({ id: seq, method: 'thread/archive', params: { threadId: currentId } });
+              return;
+            }
+            failed.push(currentId);
+            advance();
+            return;
+          }
+          if (isNotFound) {
             notFound.push(currentId);
             advance();
             return;
           }
-          if (!deleteSupported) {
-            if (currentArchived) deleted.push(currentId);
-            else failed.push(currentId);
-            advance();
-            return;
-          }
-          phase = 'delete';
-          seq += 1;
-          writeRpc({ id: seq, method: 'thread/delete', params: { threadId: currentId } });
+          failed.push(currentId);
+          advance();
           return;
         }
 
-        // phase === 'delete' (never deletes the AGY-Powertools section itself)
-        if (!msg.error) {
+        // phase === 'archive' (archive-only policy or legacy archive-and-delete fallback on older CLIs)
+        if (!msg.error || errMsg.includes('already archived')) {
           deleted.push(currentId);
-          advance();
-          return;
-        }
-        if (isUnknownMethod) {
-          deleteSupported = false;
-          if (currentArchived) deleted.push(currentId);
-          else failed.push(currentId);
-          advance();
-          return;
-        }
-        if (isNotFound) {
-          if (currentArchived) deleted.push(currentId);
-          else notFound.push(currentId);
+        } else if (isNotFound) {
+          notFound.push(currentId);
         } else {
           failed.push(currentId);
         }
@@ -413,6 +416,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   const cfg = resolveEffectiveCodexConfig(codexConfig);
   const binPath = resolveCodexBinary();
   if (!binPath) {
+    try { stdinRl?.close(); } catch {}
     emit({ type: 'error', code: 'codex-not-found', message: 'Codex CLI not found in PATH' });
     process.exit(1);
   }
@@ -428,6 +432,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   try {
     initialTurnInput = buildCodexUserInput(promptText, req.images, cwd);
   } catch (err) {
+    try { stdinRl?.close(); } catch {}
     emit({ type: 'error', code: err?.code || 'invalid-image', message: sanitizeText(err?.message || String(err), 1000) });
     process.exitCode = 1;
     return;
@@ -442,6 +447,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   const ephemeral = req.ephemeral === true;
   const nestedAgentsEnabled = req.nestedAgents === true;
   const autoArchive = !ephemeral && cfg.autoArchiveOnComplete === true;
+  const targetProjectName = ephemeral ? '' : (typeof cfg.projectName === 'string' ? cfg.projectName.trim() : '');
   const targetSectionName = ephemeral ? '' : (typeof cfg.sectionName === 'string' ? cfg.sectionName.trim() : '');
 
   let rootThreadId = (!ephemeral && typeof req.sessionId === 'string' && SESSION_ID_RE.test(req.sessionId.trim()))
@@ -463,8 +469,25 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   let retriedAfterUnarchive = false;
   let threadReqId = 0;
   let turnReqId = 0;
+  let resolvedProjectId = '';
+  let projectListReqId = 0;
+  let projectListPages = 0;
+  let projectCreateReqId = 0;
+  let projectCreateRetriedUuid = false;
+  let projectUpdateReqId = 0;
+  let projectBackfillMode = false;
+  let projectSupported = true;
+  let startSentWithProject = false;
+  let retriedStartWithoutProject = false;
   let sectionListReqId = 0;
+  let sectionListPages = 0;
   let sectionCreateReqId = 0;
+  let sectionMoveReqId = 0;
+  let sectionMoveRetries = 0;
+  let resolvedSectionId = '';
+  let sectionRetryTimer = null;
+  let waitingHousekeeping = false;
+  let housekeepingTimer = null;
   let archiveReqId = 0;
   let archiving = false;
   let archiveTimer = null;
@@ -475,6 +498,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
   const pendingQuestions = new Map();
   const seenToolIds = new Set();
   const childReasoningBufs = new Map();
+  const childTextState = new Map();
 
   const child = spawnCodexAppServer(binPath, cfg);
 
@@ -517,6 +541,97 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     });
   };
 
+  const sendThreadStart = (includeProject = Boolean(resolvedProjectId)) => {
+    startSentWithProject = Boolean(includeProject && resolvedProjectId);
+    threadReqId = ++rpcSeq;
+    writeRpc({
+      id: threadReqId,
+      method: 'thread/start',
+      params: {
+        cwd,
+        sandbox,
+        approvalPolicy: 'never',
+        ephemeral,
+        serviceName: 'agy_powertools_mods_agent_direct',
+        ...(startSentWithProject ? { projectId: resolvedProjectId } : {}),
+        ...(requestedModel ? { model: requestedModel } : {})
+      }
+    });
+  };
+
+  const startProjectLookup = isBackfill => {
+    projectBackfillMode = Boolean(isBackfill);
+    projectListPages = 1;
+    projectListReqId = ++rpcSeq;
+    if (!writeRpc({ id: projectListReqId, method: 'project/list', params: { limit: 100 } })) {
+      projectListReqId = 0;
+      projectBackfillMode = false;
+      if (!isBackfill) sendThreadStart(false);
+    }
+  };
+
+  const sendProjectCreate = (useFreshUuid = false) => {
+    const slug = targetProjectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+    const idempotencyKey = useFreshUuid
+      ? `agy-powertools-project:${randomUUID()}`
+      : `agy-powertools-project:${slug}:v1`;
+    projectCreateReqId = ++rpcSeq;
+    if (!writeRpc({
+      id: projectCreateReqId,
+      method: 'project/create',
+      params: {
+        name: targetProjectName,
+        roots: [],
+        metadata: { managedBy: 'agy-powertools-mods-agent-direct' },
+        idempotencyKey
+      }
+    })) {
+      projectCreateReqId = 0;
+      onProjectResolved('');
+    }
+  };
+
+  const hasPendingHousekeeping = () => Boolean(
+    (projectBackfillMode && (projectListReqId || projectCreateReqId || projectUpdateReqId))
+    || sectionListReqId
+    || sectionCreateReqId
+    || sectionMoveReqId
+    || sectionRetryTimer
+  );
+
+  const sendSectionMove = sid => {
+    if (!sid || !rootThreadId || finished) return;
+    resolvedSectionId = sid;
+    sectionMoveReqId = ++rpcSeq;
+    if (!writeRpc({ id: sectionMoveReqId, method: 'thread/section/move', params: { threadId: rootThreadId, sectionId: sid } })) {
+      sectionMoveReqId = 0;
+      maybeFinishHousekeeping();
+    }
+  };
+
+  const onProjectResolved = pid => {
+    resolvedProjectId = typeof pid === 'string' ? pid.trim() : '';
+    if (!projectBackfillMode) {
+      sendThreadStart(Boolean(resolvedProjectId));
+      return;
+    }
+    if (resolvedProjectId && rootThreadId && !finished) {
+      projectUpdateReqId = ++rpcSeq;
+      if (!writeRpc({
+        id: projectUpdateReqId,
+        method: 'thread/metadata/update',
+        params: { threadId: rootThreadId, projectId: resolvedProjectId }
+      })) {
+        projectUpdateReqId = 0;
+        projectBackfillMode = false;
+        maybeFinishHousekeeping();
+      }
+      return;
+    }
+    projectBackfillMode = false;
+    maybeFinishHousekeeping();
+  };
+
   const sendSteerToCodex = steerMsg => {
     const label = steerMsg.source === 'user' ? '[User Guidance]' : '[Parent Guidance]';
     const body = `${label} ${String(steerMsg.message || '').trim()}`;
@@ -550,6 +665,9 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     if (finished) return;
     finished = true;
     clearTimeout(archiveTimer);
+    clearTimeout(housekeepingTimer);
+    clearTimeout(sectionRetryTimer);
+    sectionRetryTimer = null;
     for (const cid of [...childReasoningBufs.keys()]) flushChildReasoning(cid);
     const resumeCmd = !ephemeral && rootThreadId
       ? (archivedOnDone ? `codex unarchive ${rootThreadId} && codex resume ${rootThreadId}` : `codex resume ${rootThreadId}`)
@@ -569,12 +687,8 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     process.exit(0);
   };
 
-  const finishSuccess = finalOverride => {
+  const proceedAfterHousekeeping = () => {
     if (finished || archiving) return;
-    flushReasoning();
-    pendingFinalText = (typeof finalOverride === 'string' && finalOverride.trim())
-      ? finalOverride.trim()
-      : fullText.trim();
     if (autoArchive && rootThreadId) {
       archiving = true;
       archiveReqId = ++rpcSeq;
@@ -587,10 +701,38 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     emitDoneAndExit();
   };
 
+  const maybeFinishHousekeeping = () => {
+    if (!waitingHousekeeping || hasPendingHousekeeping()) return;
+    clearTimeout(housekeepingTimer);
+    waitingHousekeeping = false;
+    proceedAfterHousekeeping();
+  };
+
+  const finishSuccess = finalOverride => {
+    if (finished || archiving || waitingHousekeeping) return;
+    flushReasoning();
+    pendingFinalText = (typeof finalOverride === 'string' && finalOverride.trim())
+      ? finalOverride.trim()
+      : fullText.trim();
+    if (hasPendingHousekeeping()) {
+      waitingHousekeeping = true;
+      housekeepingTimer = setTimeout(() => {
+        waitingHousekeeping = false;
+        proceedAfterHousekeeping();
+      }, 1500);
+      housekeepingTimer.unref?.();
+      return;
+    }
+    proceedAfterHousekeeping();
+  };
+
   const finishError = (code, message) => {
     if (finished) return;
     finished = true;
     clearTimeout(archiveTimer);
+    clearTimeout(housekeepingTimer);
+    clearTimeout(sectionRetryTimer);
+    sectionRetryTimer = null;
     if (autoArchive && rootThreadId && !archiving) {
       try {
         child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'thread/archive', params: { threadId: rootThreadId } }) + '\n', 'utf8');
@@ -652,12 +794,19 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     stderrBuf = (stderrBuf + chunk).slice(-4000);
   });
 
+  const formatCommandSummary = rawCmd => {
+    if (typeof rawCmd === 'string') return sanitizeText(rawCmd, 160);
+    if (Array.isArray(rawCmd)) return sanitizeText(rawCmd.map(v => String(v ?? '')).join(' '), 160);
+    return '';
+  };
+
   const emitToolEvent = (item, itemType, itemId, completed, childId = '') => {
     const scope = childId ? { childId } : {};
     if (itemType === 'commandExecution') {
+      const cmdSummary = formatCommandSummary(item.command);
       if (!completed) {
         if (!childId) seenToolIds.add(itemId);
-        emit({ type: 'tool_start', ...scope, id: itemId, name: 'shell', path: '' });
+        emit({ type: 'tool_start', ...scope, id: itemId, name: 'shell', path: '', ...(cmdSummary ? { summary: cmdSummary } : {}) });
       } else {
         const ok = item.status !== 'failed' && item.status !== 'declined' && (item.exitCode === undefined || item.exitCode === 0);
         emit({
@@ -666,6 +815,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
           id: itemId,
           name: 'shell',
           ok,
+          ...(cmdSummary ? { summary: cmdSummary } : {}),
           output: typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(0, 2000) : ''
         });
       }
@@ -715,6 +865,26 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     return false;
   };
 
+  const emitCollabChildren = (item, completed, parentChildId = '') => {
+    const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [];
+    const states = item.agentsStates && typeof item.agentsStates === 'object' ? item.agentsStates : {};
+    const childIds = [...new Set([...receivers, ...Object.keys(states)])].filter(id => typeof id === 'string' && SESSION_ID_RE.test(id));
+    for (const cid of childIds) {
+      const stObj = states[cid] && typeof states[cid] === 'object' ? states[cid] : {};
+      const st = normalizeCollabStatus(stObj.status || (completed ? 'completed' : 'running'));
+      emit({
+        type: 'child_agent',
+        childId: cid,
+        ...(parentChildId && parentChildId !== cid ? { parentChildId } : {}),
+        ...(typeof item.model === 'string' && item.model.trim() ? { model: item.model.trim() } : {}),
+        ...(typeof item.reasoningEffort === 'string' && VALID_EFFORTS.has(item.reasoningEffort) ? { reasoningEffort: item.reasoningEffort } : {}),
+        ...(typeof item.prompt === 'string' && item.prompt.trim() ? { prompt: sanitizeText(item.prompt, 320) } : {}),
+        status: st,
+        ...(typeof stObj.message === 'string' && stObj.message.trim() ? { summary: sanitizeText(stObj.message, 500) } : {})
+      });
+    }
+  };
+
   const outRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   outRl.on('line', line => {
     if (!line.trim() || finished) return;
@@ -725,7 +895,9 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
     // 1. Server requests
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
       if (msg.method === 'item/tool/requestUserInput' || msg.method === 'tool/requestUserInput') {
-        if (req.steering === true) {
+        const reqTid = String(msg.params?.threadId || '').trim();
+        const isRootRequest = !reqTid || !rootThreadId || reqTid === rootThreadId;
+        if (req.steering === true && isRootRequest) {
           const q = extractUserInputQuestion(msg.id, msg.params || {});
           const key = String(msg.id);
           pendingQuestions.set(key, { key, rpcId: msg.id, questionId: q.questionId });
@@ -755,10 +927,65 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
         return;
       }
       if (msg.error) {
+        if (msg.id === projectListReqId) {
+          projectListReqId = 0;
+          projectSupported = false;
+          onProjectResolved('');
+          return;
+        }
+        if (msg.id === projectCreateReqId) {
+          projectCreateReqId = 0;
+          if (/deleted project/i.test(String(msg.error.message || '')) && !projectCreateRetriedUuid) {
+            projectCreateRetriedUuid = true;
+            sendProjectCreate(true);
+            return;
+          }
+          projectSupported = false;
+          onProjectResolved('');
+          return;
+        }
+        if (msg.id === projectUpdateReqId) {
+          projectUpdateReqId = 0;
+          projectBackfillMode = false;
+          maybeFinishHousekeeping();
+          return;
+        }
+        if (msg.id === sectionListReqId) {
+          sectionListReqId = 0;
+          maybeFinishHousekeeping();
+          return;
+        }
+        if (msg.id === sectionCreateReqId) {
+          sectionCreateReqId = 0;
+          maybeFinishHousekeeping();
+          return;
+        }
+        if (msg.id === sectionMoveReqId) {
+          sectionMoveReqId = 0;
+          if (resolvedSectionId && rootThreadId && sectionMoveRetries < 1 && !finished) {
+            sectionMoveRetries += 1;
+            sectionRetryTimer = setTimeout(() => {
+              sectionRetryTimer = null;
+              sendSectionMove(resolvedSectionId);
+            }, 150);
+            sectionRetryTimer.unref?.();
+          } else {
+            maybeFinishHousekeeping();
+          }
+          return;
+        }
         if (msg.id === threadReqId && isResuming && rootThreadId && !retriedAfterUnarchive && /archived/i.test(String(msg.error.message || ''))) {
           retriedAfterUnarchive = true;
           unarchiveReqId = ++rpcSeq;
           writeRpc({ id: unarchiveReqId, method: 'thread/unarchive', params: { threadId: rootThreadId } });
+          return;
+        }
+        if (msg.id === threadReqId && !isResuming && startSentWithProject && !retriedStartWithoutProject
+          && (Number(msg.error.code) === -32602 || /project/i.test(String(msg.error.message || '')))) {
+          retriedStartWithoutProject = true;
+          projectSupported = false;
+          resolvedProjectId = '';
+          sendThreadStart(false);
           return;
         }
         if (msg.id === initReqId || msg.id === unarchiveReqId || msg.id === threadReqId || msg.id === turnReqId) {
@@ -770,21 +997,47 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
         writeRpc({ method: 'initialized', params: {} });
         if (rootThreadId) {
           sendThreadResume();
+        } else if (targetProjectName && projectSupported) {
+          startProjectLookup(false);
         } else {
-          threadReqId = ++rpcSeq;
-          writeRpc({
-            id: threadReqId,
-            method: 'thread/start',
-            params: {
-              cwd,
-              sandbox,
-              approvalPolicy: 'never',
-              ephemeral,
-              serviceName: 'agy_powertools_mods_agent_direct',
-              ...(requestedModel ? { model: requestedModel } : {})
-            }
-          });
+          sendThreadStart(false);
         }
+        return;
+      }
+      if (msg.id === projectListReqId && targetProjectName) {
+        projectListReqId = 0;
+        const rows = Array.isArray(msg.result?.data)
+          ? msg.result.data
+          : (Array.isArray(msg.result?.projects) ? msg.result.projects : []);
+        const want = targetProjectName.toLowerCase();
+        const found = rows.find(pr => typeof pr?.name === 'string' && pr.name.trim().toLowerCase() === want && typeof pr?.id === 'string' && pr.id.trim());
+        if (found) {
+          onProjectResolved(found.id.trim());
+          return;
+        }
+        const nextCursor = typeof msg.result?.nextCursor === 'string' ? msg.result.nextCursor.trim() : '';
+        if (nextCursor && projectListPages < 5) {
+          projectListPages += 1;
+          projectListReqId = ++rpcSeq;
+          if (!writeRpc({ id: projectListReqId, method: 'project/list', params: { cursor: nextCursor, limit: 100 } })) {
+            projectListReqId = 0;
+            onProjectResolved('');
+          }
+          return;
+        }
+        sendProjectCreate(false);
+        return;
+      }
+      if (msg.id === projectCreateReqId) {
+        projectCreateReqId = 0;
+        const pid = msg.result?.project?.id || msg.result?.id || '';
+        onProjectResolved(typeof pid === 'string' ? pid.trim() : '');
+        return;
+      }
+      if (msg.id === projectUpdateReqId) {
+        projectUpdateReqId = 0;
+        projectBackfillMode = false;
+        maybeFinishHousekeeping();
         return;
       }
       if (msg.id === unarchiveReqId) {
@@ -802,9 +1055,15 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
           model: formatModel(activeModel)
         });
         emit({ type: 'phase', phase: 'thinking' });
+        if (isResuming && targetProjectName && projectSupported && rootThreadId && !threadObj?.projectId) {
+          startProjectLookup(true);
+        }
         if (targetSectionName && rootThreadId) {
+          sectionListPages = 1;
           sectionListReqId = ++rpcSeq;
-          writeRpc({ id: sectionListReqId, method: 'threadSection/list', params: { limit: 100 } });
+          if (!writeRpc({ id: sectionListReqId, method: 'threadSection/list', params: { limit: 100 } })) {
+            sectionListReqId = 0;
+          }
         }
         turnReqId = ++rpcSeq;
         writeRpc({
@@ -819,24 +1078,46 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
         return;
       }
       if (msg.id === sectionListReqId && targetSectionName && rootThreadId) {
+        sectionListReqId = 0;
         const rows = Array.isArray(msg.result?.sections)
           ? msg.result.sections
           : (Array.isArray(msg.result?.data) ? msg.result.data : []);
         const want = targetSectionName.toLowerCase();
         const found = rows.find(s => typeof s?.name === 'string' && s.name.trim().toLowerCase() === want && typeof s?.id === 'string' && s.id.trim());
         if (found) {
-          writeRpc({ id: ++rpcSeq, method: 'thread/section/move', params: { threadId: rootThreadId, sectionId: found.id.trim() } });
-        } else {
-          sectionCreateReqId = ++rpcSeq;
-          writeRpc({ id: sectionCreateReqId, method: 'threadSection/create', params: { name: targetSectionName } });
+          sendSectionMove(found.id.trim());
+          return;
+        }
+        const nextCursor = typeof msg.result?.nextCursor === 'string' ? msg.result.nextCursor.trim() : '';
+        if (nextCursor && sectionListPages < 5) {
+          sectionListPages += 1;
+          sectionListReqId = ++rpcSeq;
+          if (!writeRpc({ id: sectionListReqId, method: 'threadSection/list', params: { cursor: nextCursor, limit: 100 } })) {
+            sectionListReqId = 0;
+            maybeFinishHousekeeping();
+          }
+          return;
+        }
+        sectionCreateReqId = ++rpcSeq;
+        if (!writeRpc({ id: sectionCreateReqId, method: 'threadSection/create', params: { name: targetSectionName } })) {
+          sectionCreateReqId = 0;
+          maybeFinishHousekeeping();
         }
         return;
       }
       if (msg.id === sectionCreateReqId && rootThreadId) {
+        sectionCreateReqId = 0;
         const sid = msg.result?.section?.id || msg.result?.id || '';
         if (typeof sid === 'string' && sid.trim()) {
-          writeRpc({ id: ++rpcSeq, method: 'thread/section/move', params: { threadId: rootThreadId, sectionId: sid.trim() } });
+          sendSectionMove(sid.trim());
+        } else {
+          maybeFinishHousekeeping();
         }
+        return;
+      }
+      if (msg.id === sectionMoveReqId) {
+        sectionMoveReqId = 0;
+        maybeFinishHousekeeping();
         return;
       }
       if (msg.id === turnReqId) {
@@ -862,9 +1143,13 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       if (method === 'thread/started') {
         const tObj = p.thread || {};
         const subSrc = tObj.source?.subAgent?.thread_spawn || tObj.source?.subagent?.thread_spawn || {};
+        const parentTid = typeof tObj.parentThreadId === 'string' && tObj.parentThreadId.trim() && tObj.parentThreadId.trim() !== rootThreadId
+          ? tObj.parentThreadId.trim()
+          : '';
         emit({
           type: 'child_agent',
           childId: cid,
+          ...(parentTid && SESSION_ID_RE.test(parentTid) ? { parentChildId: parentTid } : {}),
           ...(typeof subSrc.agent_nickname === 'string' && subSrc.agent_nickname.trim() ? { nickname: subSrc.agent_nickname.trim() } : {}),
           ...(typeof subSrc.agent_role === 'string' && subSrc.agent_role.trim() ? { role: subSrc.agent_role.trim() } : {}),
           ...(typeof subSrc.agent_path === 'string' && subSrc.agent_path.trim() ? { path: subSrc.agent_path.trim() } : {}),
@@ -886,18 +1171,27 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
       if (method === 'item/agentMessage/delta') {
         flushChildReasoning(cid);
         const d = typeof p.delta === 'string' ? p.delta : (typeof p.text === 'string' ? p.text : '');
-        if (d) emit({ type: 'delta', childId: cid, text: d });
+        if (d) {
+          const st = childTextState.get(cid) || { hasText: false, endsWithNl: false, streamedInMsg: false };
+          st.hasText = true;
+          st.endsWithNl = d.endsWith('\n');
+          st.streamedInMsg = true;
+          childTextState.set(cid, st);
+          emit({ type: 'delta', childId: cid, text: d });
+        }
         return;
       }
       if (method === 'thread/tokenUsage/updated') {
         const tu = p.tokenUsage || p;
         const tot = extractUsageObj(tu.total || tu);
+        const rawLast = extractUsageObj(tu.last);
         const cw = Number(tu.modelContextWindow ?? tu.model_context_window ?? p.modelContextWindow ?? 0);
-        if (tot) {
+        if (tot || rawLast) {
           emit({
             type: 'usage',
             childId: cid,
-            ...tot,
+            ...(tot || rawLast),
+            ...(rawLast ? { lastUsage: rawLast } : {}),
             ...(Number.isFinite(cw) && cw >= 1024 ? { contextWindow: Math.floor(cw) } : {})
           });
         }
@@ -908,7 +1202,54 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
         const item = p.item && typeof p.item === 'object' ? p.item : p;
         const itemType = String(item.type || '');
         const itemId = String(item.id || p.itemId || `citem_${cid}`);
-        if (itemType !== 'agentMessage') flushChildReasoning(cid);
+        if (itemType === 'agentMessage') {
+          const st = childTextState.get(cid) || { hasText: false, endsWithNl: false, streamedInMsg: false };
+          if (!completed) {
+            st.streamedInMsg = false;
+            if (st.hasText && !st.endsWithNl) {
+              st.endsWithNl = true;
+              emit({ type: 'delta', childId: cid, text: '\n\n' });
+            }
+            childTextState.set(cid, st);
+            return;
+          }
+          flushChildReasoning(cid);
+          const finalMsg = typeof item.text === 'string'
+            ? item.text
+            : (Array.isArray(item.content) ? item.content.map(c => c?.text || '').join('') : '');
+          if (finalMsg && !st.streamedInMsg) {
+            if (st.hasText && !st.endsWithNl) emit({ type: 'delta', childId: cid, text: '\n\n' });
+            st.hasText = true;
+            st.endsWithNl = finalMsg.endsWith('\n');
+            childTextState.set(cid, st);
+            emit({ type: 'delta', childId: cid, text: finalMsg });
+          }
+          return;
+        }
+        if (itemType === 'collabAgentToolCall') {
+          flushChildReasoning(cid);
+          emitCollabChildren(item, completed, cid);
+          return;
+        }
+        if (itemType === 'subAgentActivity') {
+          flushChildReasoning(cid);
+          const subCid = typeof item.agentThreadId === 'string' ? item.agentThreadId.trim() : '';
+          if (subCid && SESSION_ID_RE.test(subCid)) {
+            const pathLeaf = typeof item.agentPath === 'string' ? item.agentPath.trim().split('/').filter(Boolean).pop() : '';
+            emit({
+              type: 'child_agent',
+              childId: subCid,
+              ...(subCid !== cid ? { parentChildId: cid } : {}),
+              ...(pathLeaf ? { nickname: pathLeaf } : {}),
+              ...(typeof item.agentPath === 'string' && item.agentPath.trim() ? { path: item.agentPath.trim() } : {}),
+              ...(typeof item.model === 'string' && item.model.trim() ? { model: item.model.trim() } : {}),
+              ...(typeof item.reasoningEffort === 'string' && VALID_EFFORTS.has(item.reasoningEffort) ? { reasoningEffort: item.reasoningEffort } : {}),
+              status: completed ? 'completed' : 'running'
+            });
+          }
+          return;
+        }
+        flushChildReasoning(cid);
         emitToolEvent(item, itemType, itemId, completed, cid);
         return;
       }
@@ -1020,22 +1361,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
           }
           return;
         }
-        const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [];
-        const states = item.agentsStates && typeof item.agentsStates === 'object' ? item.agentsStates : {};
-        const childIds = [...new Set([...receivers, ...Object.keys(states)])].filter(id => typeof id === 'string' && SESSION_ID_RE.test(id));
-        for (const cid of childIds) {
-          const stObj = states[cid] && typeof states[cid] === 'object' ? states[cid] : {};
-          const st = normalizeCollabStatus(stObj.status || (completed ? 'completed' : 'running'));
-          emit({
-            type: 'child_agent',
-            childId: cid,
-            ...(typeof item.model === 'string' && item.model.trim() ? { model: item.model.trim() } : {}),
-            ...(typeof item.reasoningEffort === 'string' && VALID_EFFORTS.has(item.reasoningEffort) ? { reasoningEffort: item.reasoningEffort } : {}),
-            ...(typeof item.prompt === 'string' && item.prompt.trim() ? { prompt: sanitizeText(item.prompt, 320) } : {}),
-            status: st,
-            ...(typeof stObj.message === 'string' && stObj.message.trim() ? { summary: sanitizeText(stObj.message, 500) } : {})
-          });
-        }
+        emitCollabChildren(item, completed);
         return;
       }
       if (itemType === 'subAgentActivity') {
@@ -1077,7 +1403,7 @@ export async function runCodexDriver(req, stdinRl, emit, codexConfig) {
 
   child.on('error', err => finishError('codex-spawn-error', err.message));
   child.on('close', code => {
-    if (archiving && !finished) {
+    if ((archiving || waitingHousekeeping) && !finished) {
       emitDoneAndExit();
       return;
     }

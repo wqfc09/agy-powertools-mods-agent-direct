@@ -6,8 +6,8 @@
   "entry": "adapter.mjs",
   "defaultModel": "codex/default",
   "description": {
-    "zh-CN": "直连各家引擎原生服务协议的子智能体伴生插件：将本机 Codex App Server 与可选原版 Pi CLI（--mode rpc）聚合到单一插件，内建热加载 config.json、AGY-Powertools 独立分区归类与关记忆隔离，并按宿主协议自动启用可选实时引导、会话清理与孙代理遥测。",
-    "en": "Direct native-protocol subagent companion adapter combining local Codex App Server and optional upstream Pi CLI (--mode rpc), with hot-reloadable config.json, AGY-Powertools section grouping, memory isolation, and host-negotiated optional live steering, cleanup, and nested subagent telemetry."
+    "zh-CN": "直连各家引擎原生服务协议的子智能体伴生插件：将本机 Codex App Server 与可选原版 Pi CLI（--mode rpc）聚合到单一插件，内建热加载 config.json、AGY-Powertools 专用项目集中归类、直接删除清理与关记忆隔离，并按宿主协议自动启用可选实时引导、图片附件与孙代理遥测。",
+    "en": "Direct native-protocol subagent companion adapter combining local Codex App Server and optional upstream Pi CLI (--mode rpc), with hot-reloadable config.json, dedicated AGY-Powertools project grouping, direct delete cleanup, memory isolation, and host-negotiated optional live steering, images, and nested subagent telemetry."
   },
   "capabilities": {
     "streaming": true,

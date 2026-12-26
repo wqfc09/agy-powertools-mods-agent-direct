@@ -133,7 +133,7 @@ async function handleProbe() {
   const available = Boolean(codexRes.available || piRes.available);
   emit({
     available,
-    version: versions.join(' | ') || '0.1.0',
+    version: versions.join(' | ') || '0.2.0',
     ...(defaultModel ? { defaultModel } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
     models,
@@ -186,10 +186,12 @@ async function main() {
     const { req, rl } = await readFirstLineAndStream();
     const route = parseRoute(req);
     if (route.driver === 'pi' && !cfg.pi.enabled) {
+      try { rl?.close(); } catch {}
       emit({ type: 'error', code: 'driver-disabled', message: 'Pi driver is disabled in config.json (set pi.enabled = true to enable)' });
       process.exit(1);
     }
     if (route.driver === 'codex' && !cfg.codex.enabled) {
+      try { rl?.close(); } catch {}
       emit({ type: 'error', code: 'driver-disabled', message: 'Codex driver is disabled in config.json (set codex.enabled = true to enable)' });
       process.exit(1);
     }

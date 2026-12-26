@@ -1,8 +1,9 @@
 {
   "codex": {
     "enabled": true,
-    "sectionName": "AGY-Powertools",
-    "cleanupPolicy": "archive-and-delete",
+    "projectName": "AGY-Powertools",
+    "sectionName": "",
+    "cleanupPolicy": "delete",
     "disableMemories": true,
     "disableHistory": true,
     "disableNotify": true,

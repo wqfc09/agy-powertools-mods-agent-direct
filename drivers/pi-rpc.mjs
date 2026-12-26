@@ -307,6 +307,7 @@ export async function runPiDriver(req, stdinRl, emit) {
   try {
     initialImages = loadPiImageContents(req.images, cwd);
   } catch (err) {
+    try { stdinRl?.close(); } catch {}
     emit({ type: 'error', code: err?.code || 'invalid-image', message: String(err?.message || err) });
     process.exitCode = 1;
     return;
@@ -314,6 +315,7 @@ export async function runPiDriver(req, stdinRl, emit) {
 
   const rawRequestedSid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
   if (!ephemeral && rawRequestedSid && !SESSION_ID_RE.test(rawRequestedSid)) {
+    try { stdinRl?.close(); } catch {}
     emit({ type: 'error', code: 'invalid-session-id', message: 'Invalid sessionId format' });
     process.exitCode = 1;
     return;
@@ -324,6 +326,7 @@ export async function runPiDriver(req, stdinRl, emit) {
   if (!ephemeral && rawRequestedSid) {
     resolvedSessionFile = resolveExistingSessionFile(sDir, rawRequestedSid);
     if (!resolvedSessionFile) {
+      try { stdinRl?.close(); } catch {}
       emit({ type: 'error', code: 'session-not-found', message: `Pi session not found: ${rawRequestedSid}` });
       process.exitCode = 1;
       return;
@@ -397,6 +400,7 @@ export async function runPiDriver(req, stdinRl, emit) {
   let buf = '';
   let errText = '';
   let finalText = '';
+  let msgStreamedText = '';
   let reasoningBuf = '';
   let blockedPromptError = '';
   let promptRejectedError = '';
@@ -567,6 +571,11 @@ export async function runPiDriver(req, stdinRl, emit) {
         continue;
       }
 
+      if (evType === 'message_start') {
+        msgStreamedText = '';
+        continue;
+      }
+
       if (evType === 'message_update') {
         const deltaType = String(ev.assistantMessageEvent?.type || ev.deltaType || '');
         const text = String(ev.assistantMessageEvent?.delta ?? ev.delta ?? ev.text ?? '');
@@ -575,6 +584,11 @@ export async function runPiDriver(req, stdinRl, emit) {
           reasoningBuf += text;
         } else if (!deltaType || deltaType === 'text_delta' || deltaType === 'text') {
           flushReasoning();
+          if (!msgStreamedText && finalText && !finalText.endsWith('\n')) {
+            finalText += '\n\n';
+            emit({ type: 'delta', text: '\n\n' });
+          }
+          msgStreamedText += text;
           finalText += text;
           emit({ type: 'delta', text });
         }
@@ -634,7 +648,14 @@ export async function runPiDriver(req, stdinRl, emit) {
             emit({ type: 'usage', ...usage, lastUsage });
           }
         }
-        if (evType === 'message_end' && typeof ev.message?.text === 'string' && ev.message.text) finalText = ev.message.text;
+        if (evType === 'message_end') {
+          const endText = typeof ev.message?.text === 'string' ? ev.message.text : '';
+          if (endText && !msgStreamedText) {
+            if (finalText && !finalText.endsWith('\n')) finalText += '\n\n';
+            finalText += endText;
+          }
+          msgStreamedText = '';
+        }
         if (evType === 'agent_settled') {
           shutdownChild();
         } else if (evType === 'agent_end') {

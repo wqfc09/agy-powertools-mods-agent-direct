@@ -52,11 +52,12 @@ git clone https://github.com/wqfc09/agy-powertools-mods-agent-direct.git \
 
 Before finishing setup, ask the user how they want `config.json` configured (defaults are pre-filled):
 
-- **Codex Desktop section name (`codex.sectionName`)**: default `"AGY-Powertools"` (custom name supported, or `""` to disable section grouping).
-- **Codex cleanup policy (`codex.cleanupPolicy`)** when clicking Clear/Delete in Powertools (the section itself is never deleted):
-  1. `"archive-and-delete"` *(default)*: archive then permanently delete the Codex thread (`thread/archive` -> `thread/delete`).
-  2. `"archive-only"`: archive the Codex thread without deleting its rollout history (`thread/archive` only).
-  3. `"keep"`: clear only Powertools' local record and leave the Codex thread untouched.
+- **Codex Desktop project name (`codex.projectName`)**: default `"AGY-Powertools"` (checks `project/list`, creates an empty-root project if missing, and attaches new threads via `thread/start.projectId`; set to `""` to disable). Optional `codex.sectionName` defaults to `""`.
+- **Codex cleanup policy (`codex.cleanupPolicy`)** when clicking Clear/Delete in Powertools (the project/section itself is never deleted):
+  1. `"delete"` *(default)*: permanently delete the Codex thread directly (`thread/delete`) without archiving first.
+  2. `"archive-and-delete"`: direct `thread/delete`, falling back to `thread/archive` only on older Codex CLIs lacking `thread/delete`.
+  3. `"archive-only"`: archive the Codex thread without deleting its rollout history (`thread/archive` only).
+  4. `"keep"`: clear only Powertools' local record and leave the Codex thread untouched.
 - **Enable Pi CLI channel (`pi.enabled`)**: optional (`true` to probe/enable `pi/*` models when local `pi` CLI is installed; `false` to disable Pi completely and skip probing `pi`).
 
 ### Step 4: Write `config.json`, Verify, and Activate / Hot-Reload
@@ -68,7 +69,7 @@ node ~/.gemini/config/plugins/agy-powertools-mods-agent-direct/adapter.mjs confi
 echo '{"protocolVersion":1,"action":"probe"}' | node ~/.gemini/config/plugins/agy-powertools-mods-agent-direct/adapter.mjs probe
 ```
 
-- **First install**: verify `plugin.json` version (`0.1.0`), remind the user to restart Antigravity once, and enable trust in **Powertools -> Settings -> Advanced -> Plugins for Powertools**.
+- **First install**: verify `plugin.json` version (`0.2.0`), remind the user to restart Antigravity once, and enable trust in **Powertools -> Settings -> Advanced -> Plugins for Powertools**.
 - **Subsequent `config.json` edits (Hot Reload)**: no Antigravity restart is required; edit `config.json` and call `external_list_workers({ includeCompanionCatalog: true, forceCompanionCatalog: true })` to hot-refresh the model catalog immediately. See [MAINTENANCE.md](./MAINTENANCE.md) for the full Agent maintenance playbook.
 
 ---
@@ -81,8 +82,9 @@ Located at `~/.gemini/config/plugins/agy-powertools-mods-agent-direct/config.jso
 {
   "codex": {
     "enabled": true,
-    "sectionName": "AGY-Powertools",
-    "cleanupPolicy": "archive-and-delete",
+    "projectName": "AGY-Powertools",
+    "sectionName": "",
+    "cleanupPolicy": "delete",
     "disableMemories": true,
     "disableHistory": true,
     "disableNotify": true,
@@ -96,7 +98,7 @@ Located at `~/.gemini/config/plugins/agy-powertools-mods-agent-direct/config.jso
 ```
 
 - Every `probe`, `run`, and `delete` call reads `config.json` fresh from disk via `lib/config.mjs`.
-- Changing `codex.sectionName`, `codex.cleanupPolicy`, or isolation flags takes effect on the very next `run` or Clear/Delete action.
+- Changing `codex.projectName`, `codex.sectionName`, `codex.cleanupPolicy`, or isolation flags takes effect on the very next `run` or Clear/Delete action.
 - Toggling `codex.enabled` or `pi.enabled` hot-reloads on the next `probe` (triggerable immediately via `external_list_workers({ includeCompanionCatalog: true, forceCompanionCatalog: true })`).
 - Full field docs, troubleshooting, and reconfiguration steps live in [MAINTENANCE.md](./MAINTENANCE.md).
 
@@ -113,7 +115,7 @@ Agy Powertools' built-in Codex backend runs one-shot non-interactive `codex exec
 | Mid-run live steering (`external_steer_worker`) | Not supported | Native `turn/steer` |
 | Mid-run clarifying questions | Not supported | Native `item/tool/requestUserInput` |
 | Nested grandchild subagent telemetry | Not exposed | Native `collabAgentToolCall`, `subAgentActivity`, and child thread event routing |
-| Codex Desktop organization & cleanup | Local Powertools record only | Dedicated `AGY-Powertools` section + configurable `archive-and-delete` / `archive-only` / `keep` cleanup (never deletes the section) |
+| Codex Desktop organization & cleanup | Local Powertools record only | Dedicated `AGY-Powertools` project (`projectId`) + direct `thread/delete` cleanup (never deletes the project) |
 
 ---
 
@@ -145,12 +147,14 @@ Upstream `codex app-server` currently tags newly started persistent threads with
    - `-c 'history.persistence="none"'`: avoids writing subagent prompts into `~/.codex/history.jsonl`.
    - `-c 'notify=[]'`: suppresses desktop turn-ended notification hooks configured in `~/.codex/config.toml`.
 2. **Zero-disk ephemeral mode (`ephemeral: true`)**:
-   - Stateless / ephemeral runs pass `ephemeral: true` to `thread/start`, skip section creation/moves, and leave zero files or SQLite rows behind.
-3. **Dedicated Codex Desktop section (`AGY-Powertools`)**:
-   - Persistent threads are grouped in parallel (zero added turn latency) into `codex.sectionName` via official `threadSection/list`, `threadSection/create`, and `thread/section/move` RPCs so subagent runs stay separated from your Recents feed.
-   - Threads remain cleanly inside `AGY-Powertools` while active or kept in Powertools so multi-turn `resume` works directly without unarchiving (if a thread was archived externally, `resume` automatically retries after `thread/unarchive`).
-4. **Configurable cleanup preserving the section**:
-   - Default `archive-and-delete`: runs `thread/archive` -> `thread/delete` on Clear/Delete while never deleting the `AGY-Powertools` section itself.
+   - Stateless / ephemeral runs pass `ephemeral: true` to `thread/start`, skip project/section grouping, and leave zero files or SQLite rows behind.
+3. **Dedicated Codex Desktop project (`AGY-Powertools`)**:
+   - Before starting a persistent thread, the driver checks `project/list` for `codex.projectName` (`AGY-Powertools`), creates it with empty `roots: []` via `project/create` if missing, and passes `projectId` into `thread/start` while preserving each subagent's real `cwd` and sandbox.
+   - Resuming legacy threads without a `projectId` automatically backfills them via `thread/metadata/update`. Older Codex CLIs without `project/*` degrade gracefully without breaking turns.
+   - Optional `codex.sectionName` (default `""`) remains available if you also want sidebar section grouping via `threadSection/*` and `thread/section/move`.
+4. **Direct delete cleanup preserving the project**:
+   - Default `delete`: runs `thread/delete` directly on Clear/Delete without archiving first, while never deleting the `AGY-Powertools` project itself.
+   - Optional `archive-and-delete`: runs `thread/delete` directly and falls back to `thread/archive` only on older CLIs without `thread/delete`.
    - Optional `archive-only`: archives on Clear/Delete without deleting rollout files.
    - Optional `keep`: skips Codex-side changes on Clear/Delete.
 5. **Opt-in 100% physical isolation (`codex.codexHome`)**:
